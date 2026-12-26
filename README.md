@@ -124,10 +124,35 @@ Project your dataset onto these fields first and join assignments back by id.
 | group | Session, trajectory or other indivisible unit. Required for split and repair, optional for audit. |
 | label | Optional expected answer or class. |
 | source | Optional provenance identifier. |
-| time | Optional ISO datetime with offset, e.g. 2025-01-01T12:00:00Z. Use seconds and Z or ±HH:MM for portability. |
+| time | Optional timestamp with an explicit UTC offset. See [Time values](#time-values). |
 
 Except for text, fields have a 256-character limit and cannot have outer
 whitespace. IDs, groups, labels and sources are compared literally.
+
+### Time values
+
+Prefer `2025-01-01T00:00:00.000000001Z` or `2025-01-01T05:30:00+05:30`.
+Every supplied fractional digit counts, up to the 256-character limit for the
+whole field. The CLI compares exact integer UTC values and keeps the original
+strings for output and fingerprinting. Two representations of one instant
+can have different fingerprints. Ordinary audit permits equal times. Strict
+chronological repair keeps tied instants together.
+
+* Use a calendar date `YYYY-MM-DD` or ISO week date `YYYY-Www-D` (Monday
+  if D is omitted). Compact forms without hyphens also work. Separate the
+  date and clock with T, t or a single space.
+* Use ASCII digits. The clock accepts `HH`, `HH:MM` or `HH:MM:SS`, also
+  without colons. Omitted fields are zero. Only seconds may have a fraction,
+  introduced by a dot or comma followed by one or more digits.
+* Append uppercase Z or a signed offset. The offset uses the same clock
+  syntax, including optional seconds for compatibility with Python exports.
+  Signed zero counts as UTC. Each clock and offset independently requires
+  hours 00–23, minutes 00–59 and seconds 00–59. Both local and UTC dates
+  must fall in years 0001–9999.
+* Invalid input such as `+00:60`, leap seconds, missing offsets or mixed
+  separators within a clock fails with exit 2. Older versions could normalize
+  bad offsets or collapse sub-microsecond differences. Re-audit affected
+  datasets and regenerate any chronological candidates.
 
 ## Policy and evidence
 
@@ -182,7 +207,7 @@ Changing the group set can move existing groups. Save the assignment.
 The fingerprint hashes all projected records including splits, sorted by id,
 as one compact UTF-8 JSON array with sorted keys and literal Unicode.
 Line order and input formatting do not matter. Record the tool revision and
-Python version alongside the report, as Unicode tables and date parsing may vary.
+Python version alongside the report, as Unicode tables may vary.
 
 This checks only the supplied records. Short edits, paraphrases,
 missing group links and semantic overlap can escape detection. Boilerplate and

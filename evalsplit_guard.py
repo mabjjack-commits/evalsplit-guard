@@ -5,11 +5,12 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unicodedata
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import date
 from itertools import combinations
 from pathlib import Path
 
@@ -17,6 +18,7 @@ SPLITS = ("train", "validation", "test")
 FIELDS = {"id", "text", "split", "group", "label", "source", "time"}
 MAX_BYTES = 8 * 1024 * 1024
 MAX_ROWS = 50000
+MAX_FIELD = 256
 MAX_GRAMS = 1000000
 MAX_HITS = 3000000
 
@@ -57,14 +59,60 @@ def parse(stream, suffix):
         raise ValueError("expected .csv or .jsonl")
 
 
+# Parse the same grammar on every supported Python. fromisoformat may discard
+# digits beyond microseconds and carry malformed offset minutes into hours.
+_TIMESTAMP = re.compile(r"([0-9W-]+)[Tt ]([0-9:.,]+)(Z|[+-][0-9:.,]+)")
+_CALENDAR = re.compile(r"([0-9]{4})(-?)([0-9]{2})\2([0-9]{2})")
+_WEEK = re.compile(r"([0-9]{4})(-?)W([0-9]{2})(?:\2([0-9]))?")
+_CLOCK = re.compile(r"([0-9]{2})(?:(:?)([0-9]{2})(?:\2([0-9]{2})(?:[.,]([0-9]+))?)?)?")
+# A fraction cannot exceed the metadata field limit. A fixed denominator
+# keeps subsecond offsets and arbitrary accepted precision exact with integers.
+_TICKS = 10 ** MAX_FIELD
+_DAY = 86400 * _TICKS
+
+
+def _clock_ticks(value):
+    match = _CLOCK.fullmatch(value)
+    if not match:
+        raise ValueError
+    hour, _, minute, second, fraction = match.groups()
+    h, m, s = int(hour), int(minute or 0), int(second or 0)
+    if h > 23 or m > 59 or s > 59:
+        raise ValueError
+    ticks = (3600 * h + 60 * m + s) * _TICKS
+    if fraction:
+        ticks += int(fraction) * 10 ** (MAX_FIELD - len(fraction))
+    return ticks
+
+
 def instant(value):
+    """Comparable UTC ticks since 0001-01-01, preserving all input digits."""
     try:
-        dt = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
-        if dt.tzinfo is None:
+        if len(value) > MAX_FIELD:
             raise ValueError
-        return dt.astimezone(timezone.utc)
+        match = _TIMESTAMP.fullmatch(value)
+        if not match:
+            raise ValueError
+        day, clock, zone = match.groups()
+        calendar = _CALENDAR.fullmatch(day)
+        week = _WEEK.fullmatch(day)
+        if calendar:
+            year, _, month, number = calendar.groups()
+            local = date(int(year), int(month), int(number))
+        elif week:
+            year, _, week_number, weekday = week.groups()
+            local = date.fromisocalendar(int(year), int(week_number), int(weekday or 1))
+        else:
+            raise ValueError
+        utc = (local.toordinal() - 1) * _DAY + _clock_ticks(clock)
+        if zone != "Z":
+            offset = _clock_ticks(zone[1:])
+            utc -= offset if zone[0] == "+" else -offset
+        if not 0 <= utc < date.max.toordinal() * _DAY:
+            raise ValueError
+        return utc
     except (ValueError, OverflowError):
-        raise ValueError("expected ISO datetime with UTC offset") from None
+        raise ValueError("expected a valid ISO datetime with UTC offset") from None
 
 
 def read(path, splitting=False):
@@ -83,7 +131,7 @@ def read(path, splitting=False):
         for key, value in row.items():
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"invalid {key} at record {n}")
-            if key != "text" and (value.strip() != value or len(value) > 256):
+            if key != "text" and (value.strip() != value or len(value) > MAX_FIELD):
                 raise ValueError(f"outer whitespace or long {key} at record {n}")
             if len(value) > 8192:
                 raise ValueError(f"text too long at record {n}")
@@ -95,7 +143,10 @@ def read(path, splitting=False):
         if row["id"] in rows:
             raise ValueError(f"duplicate id at record {n}")
         if "time" in row:
-            instant(row["time"])
+            try:
+                instant(row["time"])
+            except ValueError as error:
+                raise ValueError(f"{error} at record {n}") from None
         rows[row["id"]] = row
     if not rows:
         raise ValueError("empty dataset")
