@@ -33,6 +33,82 @@ different tasks. Records d and e differ by the gate letter (Jaccard 0.962963).
 Review the pair before deleting anything. Fix the upstream grouping or labels,
 then re-run the audit. All example data is invented.
 
+## Repair an existing split
+
+Use `repair` when you have both group IDs and existing assignments. Keep the
+original file. The new JSONL preserves every record and changes only its split
+value, sorting by ID. Review moves before rebuilding any model or benchmark.
+
+```sh
+python3 evalsplit_guard.py repair examples/repairable.csv reviewed.jsonl \
+  --lock-near --chronological --json > review.json
+python3 evalsplit_guard.py audit reviewed.jsonl
+```
+
+The synthetic rover data includes three spellings/copies of one instruction,
+a shared session, a near pair and overlapping session times. Try each policy
+with a **fresh output path**. The default seed is 42.
+
+| Options | Findings before → after | Rows moved | Sizes train / validation / test | Exit |
+| --- | --- | ---: | --- | ---: |
+| defaults | 8 → 4 | 2 | 7 / 1 / 2 | 1 |
+| `--lock-near` | 8 → 2 | 3 | 8 / 1 / 1 | 1 |
+| `--lock-near --chronological` | 8 → 0 | 5 | 6 / 1 / 3 | 0 |
+
+**Historical exposure matters.** In the last row, h and j move from train to
+test. A model already trained on them cannot be fairly scored on this new test
+set. Retrain from a clean starting point or obtain new held-out examples.
+Inspect changes to class balance, group sizes and task difficulty separately.
+
+### Read the decision
+
+* Check the process exit code and the **top-level** `passed`. Repair runs
+  the regular audit twice, recording `before` and `after` with the same threshold.
+  It also checks every normalized bucket for label and source disagreements
+  across **all** records. `unresolved` retains a witness per bucket and field,
+  even if moving both rows together made the cross-split warning disappear.
+  Repair exits 1 on any remaining audit finding or unresolved conflict. It
+  accepts no budget override. It never relabels, deduplicates or drops rows.
+* `assignment` contains **all IDs** with `from`, `to`, zero-based `component`
+  and `block`. Save it privately. Use the original audit fingerprint to verify
+  the input, join the new splits by ID and compare the resulting audit hash
+  with `after.sha256`. Keep the full policy, code revision and Python version.
+  `transitions` counts rows by old then new split. `from_train` counts rows
+  leaving training. `links` gives a spanning forest of reasons for joining
+  records, with at most one fewer edge than rows. Redundant edges are omitted.
+* In the example, a–b match exactly, a–c normalize together, c–d share a
+  group and d–e are near. The links keep a through e together. Record f has
+  a different component but shares their time block. Its timestamp falls
+  inside the component's UTC range.
+
+### Constraints and reproducibility
+
+1. Connect records by shared group or normalized text, including exact
+   copies. With `--lock-near`, also connect qualifying normalized texts even
+   within a split. Locks are transitive. Endpoints of a chain may be very
+   different. Audit still checks near pairs when locking is off.
+2. By default each connected component is one block. With `--chronological`,
+   merge overlapping **or touching** closed UTC intervals transitively. Assign
+   consecutive blocks in train → validation → test order, requiring strictly
+   earlier times at each boundary. Supply time everywhere. Ordinary audit
+   allows ties. Repair always keeps exactly the original nonempty split names.
+   If too few blocks remain, it exits 2 without a candidate. Try
+   `python3 evalsplit_guard.py repair examples/leaky.csv impossible.jsonl --lock-near`
+   to see all five rows collapse to a single component.
+3. Minimize rows moved under the chosen locks, then rows leaving train.
+   In seeded mode, remaining ties minimize the sum of SHA-256 integers of
+   compact JSON arrays [seed, smallest ID in block, destination]. In time
+   mode, remaining ties minimize the sum of absolute deviations from original
+   cumulative split sizes at the cuts. Seed and time mode are mutually exclusive.
+   No ratio, class balance or conflict resolution is guaranteed. A seed
+   affects only otherwise tied plans.
+4. Dynamic programming keeps the best partial cost for each set of used splits.
+   All legal continuations depend only on that set and the current block index.
+   Time mode permits only prefixes. With at most three splits there are at most
+   eight states per block. The optimization stores backpointers linear in block
+   count. Each audit separately enforces the near-search budgets below. Highly
+   repetitive prompts can exhaust them well before the row limit.
+
 ## Input contract
 
 One UTF-8 .jsonl object per nonblank line or a UTF-8 .csv with a header.
@@ -44,8 +120,8 @@ Project your dataset onto these fields first and join assignments back by id.
 | --- | --- |
 | id | Unique record identifier. Use opaque IDs for public logs. |
 | text | Prompt or serialized input to compare, up to 8192 characters. |
-| split | Required for audit. Use train, validation or test with at least two represented. Omit for split. |
-| group | Session, trajectory or other indivisible unit. Required for split, optional for audit. |
+| split | Required for audit and repair. Use train, validation or test with at least two represented. Omit for split. |
+| group | Session, trajectory or other indivisible unit. Required for split and repair, optional for audit. |
 | label | Optional expected answer or class. |
 | source | Optional provenance identifier. |
 | time | Optional ISO datetime with offset, e.g. 2025-01-01T12:00:00Z. Use seconds and Z or ±HH:MM for portability. |
@@ -55,15 +131,17 @@ whitespace. IDs, groups, labels and sources are compared literally.
 
 ## Policy and evidence
 
-Both commands report to stdout. Use `--json` for counts, up to five witness
+All commands report to stdout. Use `--json` for counts, up to five witness
 pairs per rule, split sizes, available columns, thresholds, work counters,
 Unicode version and SHA-256. Reports include IDs but omit text, labels, group
 values, timestamps and sources. Keep data, IDs and fingerprints private as appropriate.
 
-* **0** means findings are within `--max-findings` (default 0).
-* **1** means the budget was exceeded. Split still writes the candidate for review.
-* **2** means invalid arguments, input, I/O or resource limits. Treat this as a failed check.
-  Only use the output after exit 0. Split requires a new .jsonl path.
+* **0** means the gate passed. Audit and split accept `--max-findings` (default 0).
+* **1** means the gate failed. Split and repair still write candidates for review.
+* **2** means invalid arguments, input, infeasibility, I/O or resource limits. Treat this as a failed check.
+  Use a new .jsonl path for split and repair on a filesystem supporting hard links.
+  The CLI links a completed temporary file into place to avoid partial outputs
+  or overwrites. Redirect stdout only to a separate, unused report path.
 
 Counts measure cross-split evidence, not affected rows. Each raw text and group
 counts once per unordered split pair. Within each NFKC → casefold → whitespace
@@ -83,6 +161,16 @@ pair matrix. Inputs stop at 8 MiB and 50,000 rows. Near indexing stops above
 1,000,000 distinct (text, gram) entries or 3,000,000 posting visits. Common
 templates can exhaust this budget. Sharding independently can hide leakage.
 
+## Verify the planner
+
+Run `python3 -m unittest discover -s tests -v`. The suite checks the CLI
+against the ordinary audit, reverses input order, varies Python hash seeds
+and exercises the 50,000-row boundary with synthetic tokens. A second dataset
+contains 6,000 copies of a single prompt among 9,000 rows. A smaller test
+deliberately exhausts the posting budget. For 80 generated datasets with four
+lock/time policies each, the tests enumerate all row assignments to check
+feasibility and the two primary optimization objectives independently.
+
 ## Reproduction and limits
 
 Split sorts groups by SHA-256 of the compact JSON array [integer seed, group].
@@ -96,7 +184,7 @@ as one compact UTF-8 JSON array with sorted keys and literal Unicode.
 Line order and input formatting do not matter. Record the tool revision and
 Python version alongside the report, as Unicode tables and date parsing may vary.
 
-This checks only supplied records across partitions. Short edits, paraphrases,
+This checks only the supplied records. Short edits, paraphrases,
 missing group links and semantic overlap can escape detection. Boilerplate and
 legitimate source changes can raise flags. Passing cannot establish absence
 of training contamination or validate an evaluation design.

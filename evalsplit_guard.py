@@ -1,10 +1,12 @@
-"""Offline split auditing and deterministic group assignment."""
+"""Audit splits, assign new groups or propose a leakage repair offline."""
 import argparse
 import csv
 import hashlib
 import io
 import json
+import os
 import sys
+import tempfile
 import unicodedata
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -117,7 +119,7 @@ def normalize(text):
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
-def near(buckets, threshold, flag):
+def near(buckets, threshold, flag, on_near=None):
     # Each distinct trigram contributes exactly one posting per normalized text.
     index = defaultdict(list)
     sizes = {}
@@ -141,6 +143,10 @@ def near(buckets, threshold, flag):
         for other, common in sorted(overlap.items()):
             score = common / (sizes[text] + sizes[other] - common)
             if score >= threshold:
+                if on_near is not None:
+                    # Lock representatives even when both reside in the same partition.
+                    on_near("near", next(iter(parts.values()))[0],
+                            next(iter(buckets[other].values()))[0], score)
                 for a, left in parts.items():
                     for b, right in buckets[other].items():
                         if a != b:
@@ -148,7 +154,7 @@ def near(buckets, threshold, flag):
     return {"grams": total, "posting_hits": hits}
 
 
-def audit(rows, threshold=0.8, budget=0):
+def audit(rows, threshold=0.8, budget=0, on_near=None):
     counts = Counter()
     samples = defaultdict(list)
     parts = defaultdict(list)
@@ -196,7 +202,7 @@ def audit(rows, threshold=0.8, budget=0):
                 earliest = min(parts[b], key=lambda r: instant(r["time"]))
                 if instant(latest["time"]) > instant(earliest["time"]):
                     flag("time_inversion", latest, earliest)
-    work = near(indexes["normalized"], threshold, flag)
+    work = near(indexes["normalized"], threshold, flag, on_near)
     total = sum(counts.values())
     return {"schema": 1, "sha256": digest(rows), "rows": len(rows),
             "splits": {k: len(v) for k, v in parts.items()},
@@ -206,48 +212,256 @@ def audit(rows, threshold=0.8, budget=0):
             "unicode": unicodedata.unidata_version}
 
 
+class Locks:
+    """Union by size with path compression and a reproducible witness forest."""
+
+    def __init__(self, rows):
+        self.parent = {row["id"]: row["id"] for row in rows}
+        self.size = dict.fromkeys(self.parent, 1)
+        self.links = []
+        self.conflicts = []
+        exact, normal, groups = {}, {}, {}
+        seen = set()
+        for row in rows:
+            if "group" not in row:
+                raise ValueError("repair requires group for every record")
+            text = row["text"]
+            first = exact.setdefault(text, row)
+            self.join("exact", first, row)
+            anchor = normal.setdefault(normalize(text), row)
+            self.join("normalized", anchor, first)
+            self.join("group", groups.setdefault(row["group"], row), row)
+            # Count even conflicts that already live entirely within one split.
+            for key in ("label", "source"):
+                mark = (anchor["id"], key)
+                if mark not in seen and row.get(key) != anchor.get(key):
+                    seen.add(mark)
+                    self.conflicts.append({"kind": key + "_conflict",
+                                           "ids": [anchor["id"], row["id"]]})
+
+    def find(self, key):
+        while key != self.parent[key]:
+            self.parent[key] = self.parent[self.parent[key]]
+            key = self.parent[key]
+        return key
+
+    def join(self, kind, left, right, score=None):
+        a, b = self.find(left["id"]), self.find(right["id"])
+        if a == b:
+            return
+        if self.size[a] < self.size[b]:
+            a, b = b, a
+        self.parent[b] = a
+        self.size[a] += self.size[b]
+        link = {"kind": kind, "ids": [left["id"], right["id"]]}
+        if score is not None:
+            link["jaccard"] = round(score, 6)
+        self.links.append(link)
+
+    def components(self, rows):
+        groups = defaultdict(list)
+        for row in rows:
+            groups[self.find(row["id"])].append(row)
+        return list(groups.values())
+
+
+def time_blocks(components):
+    """Merge closed UTC intervals. A legal strict cut exists only between blocks."""
+    spans = []
+    for number, component in enumerate(components):
+        times = [instant(row["time"]) for row in component]
+        spans.append((min(times), max(times), number))
+    blocks = []
+    end = None
+    for start, stop, number in sorted(spans):
+        if end is None or start > end:
+            blocks.append([])
+            end = stop
+        else:
+            end = max(end, stop)
+        blocks[-1].extend(components[number])
+    return blocks
+
+
+def optimal_plan(blocks, targets, seed, chronological):
+    """Minimize changed rows, then exports from train, then a tie breaker.
+
+    A state records the set of splits used so far. In chronological mode it
+    is a prefix, so its length also identifies the last destination. Future
+    choices depend only on that state and the next block position.
+    """
+    names = list(targets)
+    costs = {0: (0, 0, 0)}
+    history = []
+    processed = 0
+    for block in blocks:
+        counts = Counter(r["split"] for r in block)
+        penalties = []
+        for name in names:
+            moved = len(block) - counts[name]
+            exports = counts["train"] if name != "train" else 0
+            tie = 0 if chronological else int(digest([seed, block[0]["id"], name]), 16)
+            penalties.append((moved, exports, tie))
+
+        best, back = {}, {}
+        for mask, (moved, exported, tie) in costs.items():
+            # A strict time plan must start at the first split, then stay
+            # or advance by one. Never skip a split or go back.
+            active = mask.bit_length()
+            choices = (range(max(active - 1, 0), min(active + 1, len(names)))
+                       if chronological else range(len(names)))
+            for j in choices:
+                new = mask | (1 << j)
+                changes, exports, tiebreak = penalties[j]
+                if chronological and new != mask:
+                    boundary = sum(targets[s] for s in names[:j])
+                    tiebreak = abs(processed - boundary)
+                score = (moved + changes, exported + exports, tie + tiebreak)
+                if new not in best or score < best[new]:
+                    best[new] = score
+                    back[new] = (mask, j)
+        history.append(back)
+        costs = best
+        processed += len(block)
+
+    mask = (1 << len(names)) - 1
+    plan = []
+    for back in reversed(history):
+        mask, j = back[mask]
+        plan.append(names[j])
+    return plan[::-1]
+
+
+def repair(rows, threshold=0.8, seed=42, lock_near=False, chronological=False):
+    """Return a candidate plus audit evidence. Never modify the input in place."""
+    rows = sorted(rows, key=lambda r: r["id"])
+    if chronological and "time" not in rows[0]:
+        raise ValueError("--chronological requires time for every record")
+    locks = Locks(rows)
+    before = audit(rows, threshold, on_near=locks.join if lock_near else None)
+    components = locks.components(rows)
+    targets = {s: before["splits"][s] for s in SPLITS if s in before["splits"]}
+    blocks = time_blocks(components) if chronological else components
+    if len(blocks) < len(targets):
+        raise ValueError(
+            f"infeasible: need {len(targets)} nonempty splits, "
+            f"components={len(components)}, indivisible blocks={len(blocks)}, "
+            f"largest block={max(map(len, blocks))} rows, "
+            f"near locks={lock_near}, strict time={chronological}")
+    plan = optimal_plan(blocks, targets, seed, chronological)
+
+    component_id = {r["id"]: i for i, c in enumerate(components) for r in c}
+    block_id = {r["id"]: i for i, b in enumerate(blocks) for r in b}
+    candidate, assignment = [], []
+    transitions = {s: Counter() for s in targets}
+    for row in rows:
+        key = row["id"]
+        block = block_id[key]
+        dest = plan[block]
+        transitions[row["split"]][dest] += 1
+        candidate.append(dict(row, split=dest))
+        assignment.append({"id": key, "from": row["split"], "to": dest,
+                           "component": component_id[key], "block": block})
+    after = audit(candidate, threshold)
+    moved = sum(r["from"] != r["to"] for r in assignment)
+    return candidate, {
+        "operation": "repair", "schema": 1, "before": before, "after": after,
+        "policy": {"seed": None if chronological else seed, "lock_near": lock_near,
+                   "chronological": chronological, "threshold": threshold},
+        "components": len(components), "blocks": len(blocks),
+        "largest_block": max(map(len, blocks)), "moved": moved,
+        "from_train": sum(n for s, n in transitions.get("train", {}).items() if s != "train"),
+        "transitions": transitions, "assignment": assignment, "links": locks.links,
+        "unresolved": locks.conflicts,
+        "passed": after["passed"] and not locks.conflicts,
+    }
+
+
+def write_candidate(path, rows):
+    if path.suffix.lower() != ".jsonl":
+        raise ValueError("output must be .jsonl")
+    data = b"".join(encode(r).encode() + b"\n" for r in rows)
+    if len(data) > MAX_BYTES:
+        raise ValueError("assigned JSONL exceeds 8 MiB")
+    # Publish only complete candidates. A hard link also refuses existing paths.
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+        os.link(tmp.name, path)
+    finally:
+        os.unlink(tmp.name)
+
+
+def summary(report):
+    print("PASS" if report["passed"] else "FAIL", report["findings"], "findings")
+    print("Rows by split", report["splits"])
+    print("SHA256", report["sha256"])
+    for kind, count in sorted(report["counts"].items()):
+        print(kind, count, json.dumps(report["samples"][kind]))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser("audit", help="check existing partitions")
     split = commands.add_parser("split", help="assign groups and audit the result")
-    for command in (check, split):
+    fix = commands.add_parser("repair", help="repartition grouped, already split data")
+    for command in (check, split, fix):
         command.add_argument("input", type=Path)
-        command.add_argument("--threshold", type=float, default=0.8)
+        command.add_argument("--threshold", type=float, default=0.8,
+                             help="near Jaccard threshold (default 0.8)")
+        command.add_argument("--json", action="store_true",
+                             help="print JSON evidence (repair includes all IDs)")
+    for command in (check, split):
         command.add_argument("--max-findings", type=int, default=0)
-        command.add_argument("--json", action="store_true", help="machine-readable report")
-    split.add_argument("output", type=Path, help="new .jsonl file")
+    for command in (split, fix):
+        command.add_argument("output", type=Path, help="new .jsonl file")
     split.add_argument("--seed", type=int, default=42)
+    fix.add_argument("--lock-near", action="store_true",
+                     help="also join similar texts, including within splits")
+    mode = fix.add_mutually_exclusive_group()
+    mode.add_argument("--seed", type=int, default=42, help="tie breaker (default 42)")
+    mode.add_argument("--chronological", action="store_true",
+                      help="require strictly separated UTC intervals instead of seeded placement")
     args = parser.parse_args(argv)
-    splitting = args.command == "split"
-    if not 0 < args.threshold <= 1 or args.max_findings < 0:
+    if not 0 < args.threshold <= 1 or getattr(args, "max_findings", 0) < 0:
         parser.error("threshold in (0,1] and nonnegative budget required")
     try:
-        rows = read(args.input, splitting)
-        if splitting:
-            if args.output.suffix.lower() != ".jsonl":
-                raise ValueError("output must be .jsonl")
-            rows = assign(rows, args.seed)
-        report = audit(rows, args.threshold, args.max_findings)
-        if splitting:
-            report["seed"] = args.seed
-            if sum(len(encode(r).encode()) + 1 for r in rows) > MAX_BYTES:
-                raise ValueError("assigned JSONL exceeds 8 MiB")
-            with args.output.open("x", encoding="utf-8", newline="\n") as dst:
-                for row in rows:
-                    dst.write(encode(row) + "\n")
+        rows = read(args.input, args.command == "split")
+        if args.command == "repair":
+            rows, report = repair(rows, args.threshold, args.seed,
+                                  args.lock_near, args.chronological)
+        else:
+            if args.command == "split":
+                rows = assign(rows, args.seed)
+            report = audit(rows, args.threshold, args.max_findings)
+            if args.command == "split":
+                report["seed"] = args.seed
+        if args.command != "audit":
+            write_candidate(args.output, rows)
     except UnicodeError:
         parser.error("invalid Unicode input")
     except (OSError, ValueError, csv.Error) as error:
         parser.error(str(error))
     if args.json:
-        print(json.dumps(report, sort_keys=True, indent=2))
+        json.dump(report, sys.stdout, sort_keys=True, indent=2)
+        print()
+    elif args.command == "repair":
+        print("Original audit")
+        summary(report["before"])
+        print("Candidate audit")
+        summary(report["after"])
+        print(report["components"], "components,", report["blocks"], "blocks,",
+              report["moved"], "rows moved")
+        print("Rows moved from training into evaluation", report["from_train"])
+        if report["from_train"]:
+            print("Rebuild models before evaluating on former training records.")
+        print("Unresolved conflicts", len(report["unresolved"]),
+              json.dumps(report["unresolved"][:5]))
+        print("Repair gate", "PASS" if report["passed"] else "FAIL")
     else:
-        print("PASS" if report["passed"] else "FAIL", report["findings"], "findings")
-        print("Rows by split", report["splits"])
-        print("SHA256", report["sha256"])
-        for kind, count in sorted(report["counts"].items()):
-            print(kind, count, json.dumps(report["samples"][kind]))
+        summary(report)
     return 0 if report["passed"] else 1
 
 
