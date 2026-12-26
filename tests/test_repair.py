@@ -1,4 +1,6 @@
 """Regression, randomized oracle and load tests for the repair CLI."""
+from contextlib import redirect_stderr
+import io
 import itertools
 import json
 import os
@@ -123,7 +125,9 @@ class RepairCLI(unittest.TestCase):
         result = cli("repair", EX / "clean.jsonl", self.out)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("0 rows moved", result.stdout)
-        self.assertEqual(self.out.read_bytes(), (EX / "clean.jsonl").read_bytes())
+        # Git can check out the fixture as CRLF. Keep the CLI bytes untouched.
+        expected = (EX / "clean.jsonl").read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(self.out.read_bytes(), expected)
 
     def test_failed_publication_leaves_no_temporary_file(self):
         rows = guard.read(EX / "clean.jsonl")
@@ -131,6 +135,28 @@ class RepairCLI(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "no links"):
                 guard.write_candidate(self.out, rows)
         self.assertEqual(list(self.out.parent.iterdir()), [])
+
+    def test_publication_fails_closed_at_cli_boundary(self):
+        # Simulate a filesystem without hard links, then a competing creator
+        # appearing after staging. The second case still uses the real link.
+        link = guard.os.link
+
+        def competing_writer(staged, destination):
+            self.assertEqual(Path(staged).parent.resolve(), self.out.parent.resolve())
+            self.assertTrue(Path(staged).read_bytes().endswith(b"\n"))
+            self.out.write_bytes(b"other writer")
+            link(staged, destination)
+
+        def reject(failure):
+            with patch.object(guard.os, "link", side_effect=failure) as publish:
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+                    guard.main(["repair", str(EX / "clean.jsonl"), str(self.out)])
+            self.assertEqual(stopped.exception.code, 2)
+            publish.assert_called_once()
+            return {p.name: p.read_bytes() for p in self.out.parent.iterdir()}
+
+        self.assertEqual(reject(OSError("hard links unavailable")), {})
+        self.assertEqual(reject(competing_writer), {self.out.name: b"other writer"})
 
     def test_row_limit_and_high_cardinality(self):
         rng = random.Random(1234)

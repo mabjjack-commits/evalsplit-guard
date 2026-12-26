@@ -1,14 +1,26 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
-        python: ['3.9', '3.13']
+        include:
+          - os: ubuntu-24.04
+            python: '3.9'
+          - os: ubuntu-24.04
+            python: '3.13'
+          - os: windows-2025
+            python: '3.13'
+          - os: macos-15-intel
+            python: '3.13'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -16,10 +28,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m unittest discover -s tests -v
-      - run: python evalsplit_guard.py audit examples/clean.jsonl
-      - name: Require a policy rejection on synthetic leaks
-        run: |
-          status=0
-          python evalsplit_guard.py audit examples/leaky.csv --json || status=$?
-          test "$status" -eq 1
+      - name: Exercise the CLI and filesystem contracts
+        run: python tests/cli_smoke.py -v
+      - name: Run the full regression suite
+        run: python -m unittest discover -s tests -v

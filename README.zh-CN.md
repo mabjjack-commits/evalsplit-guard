@@ -25,6 +25,31 @@ python3 evalsplit_guard.py split examples/tasks.jsonl candidate.jsonl --seed 42
 报告会包含记录 ID。输入上限 8 MiB、5 万行，索引和候选访问另有限额，
 详见[英文说明](README.md)。
 
+## 跨平台文件与检查
+
+Windows 可在 **cmd.exe** 中用 `py -3` 或 `python` 运行。每条命令写一行，
+使用两个互不相同、尚不存在的输出路径。每条执行后立即用 `echo %ERRORLEVEL%`
+检查退出码，以下两条预期均为 0。
+
+```bat
+py -3 evalsplit_guard.py repair examples\repairable.csv "new split.jsonl" --lock-near --chronological --json > "new report.json"
+py -3 evalsplit_guard.py verify-repair examples\repairable.csv "new split.jsonl" "new report.json" --lock-near --chronological
+```
+
+- 输入和报告接受带或不带 BOM 的 UTF-8，记录分隔可用 LF 或 CRLF。
+  CSV 引号内的换行属于字段值，改动可能改变指纹。候选固定写为无 BOM 的
+  UTF-8 和 LF。时间比较采用记录中的 UTC 偏移，不依赖本机时区。
+- 输出目录应可信、可写并支持硬链接。分割和修复先关闭同目录临时文件，
+  再创建硬链接。目标已存在或系统拒绝链接时返回 2，无复制或覆盖回退。
+  该保护仅针对候选文件，不保证断电持久性。重定向可能在程序启动前截断报告。
+  Windows PowerShell 5.1 还可能将报告转为 UTF-16，建议用 cmd.exe 或按字节捕获输出。
+- 运行 `python tests/cli_smoke.py -v` 和 `python -m unittest discover -s tests -v`。
+  冒烟测试在含中文和空格的临时目录实跑四个命令，需要临时目录支持硬链接。
+  回归测试另模拟链接失败和其他进程抢先创建目标。[CI 配置](.github/workflows/ci.yml)
+  目标为 Ubuntu 24.04（Python 3.9、3.13）、Windows Server 2025 和 Intel 版 macOS 15
+  （后两者使用 Python 3.13）。实测结果以对应提交的任务记录为准，Intel 结果不能证明
+  ARM64 已通过测试。同一系统的不同文件系统也可能行为不同。
+
 ## 命令行门槛
 
 所有长选项必须写全且只能出现一次。重复值相同、等号与空格混用、

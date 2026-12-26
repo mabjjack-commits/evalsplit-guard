@@ -73,7 +73,9 @@ class EndToEnd(unittest.TestCase):
         out = self.path.with_name("assigned.jsonl")
         result = cli("split", self.path, out, "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(out.read_bytes(), (EX / "clean.jsonl").read_bytes())
+        # Git can check out the fixture as CRLF. Keep the CLI bytes untouched.
+        expected = (EX / "clean.jsonl").read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(out.read_bytes(), expected)
         again = cli("audit", out, "--json")
         self.assertEqual(again.returncode, 0)
         self.assertEqual(json.loads(result.stdout)["sha256"], json.loads(again.stdout)["sha256"])
@@ -88,8 +90,8 @@ class EndToEnd(unittest.TestCase):
 
     def test_bad_data(self):
         for data in ["", "[]", '{"id":"x","id":"a"}', "{", '{"id":5,"text":"x","split":"test"}',
-                     (EX / "clean.jsonl").read_text() * 2]:
-            self.path.write_text(data)
+                     (EX / "clean.jsonl").read_text(encoding="utf-8") * 2]:
+            self.path.write_text(data, encoding="utf-8")
             self.assertEqual(cli("audit", self.path).returncode, 2)
 
     def test_partial_group(self):
