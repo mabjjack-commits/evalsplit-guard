@@ -270,6 +270,41 @@ pair matrix. Inputs stop at 8 MiB and 50,000 rows. Near indexing stops above
 1,000,000 distinct (text, gram) entries or 3,000,000 posting visits. Common
 templates can exhaust this budget. Sharding independently can hide leakage.
 
+## Portable files and CLI checks
+
+The examples above use a POSIX shell. On Windows, use `py -3` or `python`
+and put each command on one line. Try this in **cmd.exe** in a fresh checkout
+with unused output names. Check `echo %ERRORLEVEL%` immediately after each
+command. Both commands should return 0.
+
+```bat
+py -3 evalsplit_guard.py repair examples\repairable.csv "new split.jsonl" --lock-near --chronological --json > "new report.json"
+py -3 evalsplit_guard.py verify-repair examples\repairable.csv "new split.jsonl" "new report.json" --lock-near --chronological
+```
+
+* Shell redirection can truncate an existing file before Python starts.
+  Use a separate, unused path for the report. Windows PowerShell 5.1 can
+  rewrite redirected output as UTF-16. Use cmd.exe or capture stdout as
+  bytes for a UTF-8 handoff.
+* Inputs and reports accept UTF-8 with or without a BOM and LF or CRLF
+  record separators. Line breaks **inside** quoted CSV values are data.
+  Changing them can change the fingerprint. Candidate files always use
+  UTF-8 without BOM and LF. Timestamps use their explicit UTC offsets,
+  independent of the host time zone.
+* Use a trusted, writable output directory on a filesystem with hard links.
+  Both `split` and `repair` close the temporary file before linking it at
+  the new name. An existing name or a refused link gives exit 2. There is
+  no copy or overwrite fallback. This protects publication of the candidate
+  only. It does not ensure crash durability or protect a redirected report.
+
+Run `python tests/cli_smoke.py -v` and `python -m unittest discover -s tests -v`.
+The smoke tests launch all four commands from a temporary directory with
+spaces and Unicode in its path. They require working hard links there.
+The regression suite also simulates link refusal and a competing writer.
+[CI](.github/workflows/ci.yml) targets Ubuntu 24.04 (Python 3.9 and 3.13),
+Windows Server 2025 and macOS 15 (3.13). Check the run for the exact commit
+and runner. Filesystem support can vary even within one OS.
+
 ## Verify the planner
 
 Run `python3 -m unittest discover -s tests -v`. The suite checks the CLI
