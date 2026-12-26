@@ -1,0 +1,6 @@
+id,text,split,group,label,source,time
+a,Pick up the orange lantern,train,s1,carry,atlas,2025-03-01T00:00:00Z
+b,Pick up the orange lantern,test,s2,drop,atlas,2025-01-10T00:00:00Z
+c,Pick   UP the orange lantern,validation,s3,carry,globe,2025-02-01T00:00:00Z
+d,Switch the observatory lights off before leaving gate A,train,s4,power,atlas,2025-01-01T00:00:00Z
+e,Switch the observatory lights off before leaving gate B,test,s1,power,atlas,2025-04-01T00:00:00Z
