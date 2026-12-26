@@ -69,3 +69,27 @@ python3 evalsplit_guard.py audit reviewed.jsonl
 
 高重复数据可能在远低于五万行时触发索引上限。更多细节见
 [修复算法与限制](README.md#repair-an-existing-split)。
+
+## 只读验收修复结果
+
+接着上面的例子，复核人拿到原始数据、候选数据、完整的修复 JSON 报告后，
+按双方事先约定的策略执行以下命令。命令只读三个文件，在终端输出摘要。
+
+```sh
+python3 evalsplit_guard.py verify-repair examples/repairable.csv reviewed.jsonl review.json \
+  --lock-near --chronological --json
+```
+
+- 复核时须重填非默认策略。默认种子 42、阈值 0.8，不锁近重复，不强制分隔时间。
+  `--seed` 与 `--chronological` 互斥。报告里的参数和通过标记均需核对。
+- 命令逐条核对 ID 和 split 以外的字段，重算两次审计、指纹、分组与近重复锁、
+  时间边界、迁移清单、训练集移出数和未解决冲突，并在内存中重放相同的优化算法。
+  即使另一种划分也通过审计，若与确定性计划不同，同样会被拒绝。
+- 退出 0 表示材料一致且门槛通过。退出 1 时，`verified=false` 表示材料或策略
+  不符，可查 `failed_checks`。若 `verified=true` 但 `passed=false`，说明材料
+  如实记录了未通过的候选。输入无效、重复 ID、无解或超限返回 2。
+- 摘要不显示 ID、原文或指纹。原始修复报告含全部 ID，需妥善保管。
+  验收仅能核对材料之间的一致性，无法证明文件来源或模型真实训练历史。
+  请从可信来源取得原始数据，单独确认训练暴露。
+- 使用相同算法和 Unicode 数据库版本的 schema 1 报告。报告限 32 MiB，结构
+  和数字长度另有限制，详见[英文验收说明](README.md#verify-a-repair-handoff)。

@@ -11,6 +11,7 @@ import tempfile
 import unicodedata
 from collections import Counter, defaultdict
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from itertools import combinations
 from pathlib import Path
 
@@ -21,6 +22,16 @@ MAX_ROWS = 50000
 MAX_FIELD = 256
 MAX_GRAMS = 1000000
 MAX_HITS = 3000000
+MAX_REPORT_BYTES = 32 * 1024 * 1024
+MAX_NUMBER_CHARS = 256
+
+
+class Infeasible(ValueError):
+    """The locked blocks cannot populate all required splits."""
+
+
+class NearLimit(ValueError):
+    """The bounded near search cannot certify this input."""
 
 
 def encode(value):
@@ -181,13 +192,13 @@ def near(buckets, threshold, flag, on_near=None):
         grams = {text[i:i+3] for i in range(len(text) - 2)}
         total += len(grams)
         if total > MAX_GRAMS:
-            raise ValueError("trigram budget exceeded")
+            raise NearLimit("trigram budget exceeded")
         overlap = Counter()
         for gram in grams:
             posting = index[gram]
             hits += len(posting)
             if hits > MAX_HITS:
-                raise ValueError("posting budget exceeded")
+                raise NearLimit("posting budget exceeded")
             overlap.update(posting)
             posting.append(text)
         sizes[text] = len(grams)
@@ -383,9 +394,7 @@ def optimal_plan(blocks, targets, seed, chronological):
     return plan[::-1]
 
 
-def repair(rows, threshold=0.8, seed=42, lock_near=False, chronological=False):
-    """Return a candidate plus audit evidence. Never modify the input in place."""
-    rows = sorted(rows, key=lambda r: r["id"])
+def constraints(rows, threshold, lock_near, chronological):
     if chronological and "time" not in rows[0]:
         raise ValueError("--chronological requires time for every record")
     locks = Locks(rows)
@@ -394,11 +403,19 @@ def repair(rows, threshold=0.8, seed=42, lock_near=False, chronological=False):
     targets = {s: before["splits"][s] for s in SPLITS if s in before["splits"]}
     blocks = time_blocks(components) if chronological else components
     if len(blocks) < len(targets):
-        raise ValueError(
+        raise Infeasible(
             f"infeasible: need {len(targets)} nonempty splits, "
             f"components={len(components)}, indivisible blocks={len(blocks)}, "
             f"largest block={max(map(len, blocks))} rows, "
             f"near locks={lock_near}, strict time={chronological}")
+    return locks, before, components, targets, blocks
+
+
+def repair(rows, threshold=0.8, seed=42, lock_near=False, chronological=False):
+    """Return a candidate plus audit evidence. Never modify the input in place."""
+    rows = sorted(rows, key=lambda r: r["id"])
+    locks, before, components, targets, blocks = constraints(
+        rows, threshold, lock_near, chronological)
     plan = optimal_plan(blocks, targets, seed, chronological)
 
     component_id = {r["id"]: i for i, c in enumerate(components) for r in c}
@@ -426,6 +443,197 @@ def repair(rows, threshold=0.8, seed=42, lock_near=False, chronological=False):
         "unresolved": locks.conflicts,
         "passed": after["passed"] and not locks.conflicts,
     }
+
+
+def _report_number(token):
+    if len(token) > MAX_NUMBER_CHARS:
+        raise ValueError
+    if any(mark in token for mark in ".eE"):
+        # Do not round a forged threshold to the nearest accepted float.
+        return Decimal(token)
+    return int(token)
+
+
+def _bound_structure(data):
+    """Limit allocation before decoding a potentially untrusted JSON tree."""
+    depth = containers = separators = 0
+    quoted = escaped = False
+    for char in data:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "[{":
+            containers += 1
+            depth += 1
+            if depth > 12 or containers > 300000:
+                raise ValueError
+        elif char in "]}":
+            depth -= 1
+        elif char == ",":
+            separators += 1
+            if separators > 1000000:
+                raise ValueError
+
+
+def read_report(path):
+    with path.open("rb") as stream:
+        data = stream.read(MAX_REPORT_BYTES + 1)
+    if len(data) > MAX_REPORT_BYTES:
+        raise ValueError
+    data = data.decode("utf-8-sig")
+    _bound_structure(data)
+    report = json.loads(data, object_pairs_hook=unique_object,
+                        parse_float=_report_number, parse_int=_report_number,
+                        parse_constant=_report_number)
+    if (not isinstance(report, dict) or report.get("operation") != "repair"
+            or type(report.get("schema")) is not int or report["schema"] != 1):
+        raise ValueError
+    return report
+
+
+def _matches(actual, expected):
+    """Compare a decoded claim to a recomputation without bool/int coercion."""
+    if isinstance(expected, dict):
+        return (isinstance(actual, dict) and actual.keys() == expected.keys()
+                and all(_matches(actual[k], v) for k, v in expected.items()))
+    if isinstance(expected, list):
+        return (isinstance(actual, list) and len(actual) == len(expected)
+                and all(_matches(a, b) for a, b in zip(actual, expected)))
+    if type(expected) is float and isinstance(actual, Decimal):
+        return actual == Decimal(str(expected))
+    return type(actual) is type(expected) and actual == expected
+
+
+def _strict_order(candidate, names):
+    bounds = {}
+    for row in candidate:
+        if "time" not in row:
+            return False
+        stamp = instant(row["time"])
+        key = row["split"]
+        lo, hi = bounds.get(key, (stamp, stamp))
+        bounds[key] = min(stamp, lo), max(stamp, hi)
+    return (set(bounds) == set(names) and
+            all(bounds[a][1] < bounds[b][0] for a, b in combinations(names, 2)))
+
+
+def verify_repair(rows, candidate, claim, threshold, seed, lock_near, chronological):
+    """Check two validated, ID-sorted datasets and a schema 1 repair report."""
+    locks, before, components, targets, blocks = constraints(
+        rows, threshold, lock_near, chronological)
+    plan = optimal_plan(blocks, targets, seed, chronological)
+    names = {r["split"] for r in candidate}
+    after = audit(candidate, threshold) if len(names) >= 2 else None
+    same_ids = [r["id"] for r in rows] == [r["id"] for r in candidate]
+    same_fields = same_ids and all(dict(b, split=a["split"]) == a
+                                   for a, b in zip(rows, candidate))
+    policy = {"threshold": threshold, "lock_near": lock_near,
+              "chronological": chronological, "seed": None if chronological else seed}
+    checks = {
+        "ids": same_ids,
+        "fields": same_fields,
+        "splits": names == targets.keys(),
+        "policy": _matches(claim.get("policy"), policy),
+        "before": _matches(claim.get("before"), before),
+        "after": after is not None and _matches(claim.get("after"), after),
+        "links": _matches(claim.get("links"), locks.links),
+        "unresolved": _matches(claim.get("unresolved"), locks.conflicts),
+        "components": _matches(claim.get("components"), len(components)),
+        "blocks": _matches(claim.get("blocks"), len(blocks)),
+        "largest_block": _matches(claim.get("largest_block"), max(map(len, blocks))),
+        "time": not chronological or _strict_order(candidate, targets),
+    }
+    for side, actual in (("before", before), ("after", after)):
+        supplied = claim.get(side)
+        for field in ("sha256", "unicode"):
+            checks[side + "_" + field] = (isinstance(supplied, dict) and actual is not None
+                                           and supplied.get(field) == actual[field])
+    # Audit accepts tied timestamps. Check strict cuts and original locks
+    # directly, including edges inside a partition in the original dataset.
+    moved = from_train = None
+    if same_ids:
+        destinations = {row["id"]: row["split"] for row in candidate}
+        checks["locks"] = all(len({destinations[r["id"]] for r in b}) == 1 for b in blocks)
+        checks["replay"] = all(destinations[r["id"]] == dest
+                               for block, dest in zip(blocks, plan) for r in block)
+        component_id = {r["id"]: i for i, c in enumerate(components) for r in c}
+        block_id = {r["id"]: i for i, b in enumerate(blocks) for r in b}
+        transitions = {s: Counter() for s in targets}
+        moves = claim.get("assignment")
+        valid = isinstance(moves, list) and len(moves) == len(rows)
+        moved = from_train = 0
+        for i, (a, b) in enumerate(zip(rows, candidate)):
+            key, old, new = a["id"], a["split"], b["split"]
+            transitions[old][new] += 1
+            moved += old != new
+            from_train += old == "train" and new != "train"
+            valid = valid and _matches(moves[i], {
+                "id": key, "from": old, "to": new,
+                "component": component_id[key], "block": block_id[key]})
+        checks["assignment"] = valid
+        checks["transitions"] = _matches(claim.get("transitions"), transitions)
+        checks["moved"] = _matches(claim.get("moved"), moved)
+        checks["from_train"] = _matches(claim.get("from_train"), from_train)
+
+    # The gate is separate from integrity: authentic reports may describe
+    # failed repairs. No counts or pass flags are taken from the report.
+    gate = bool(after and after["passed"] and not locks.conflicts)
+    checks["decision"] = claim.get("passed") is gate
+    checks["report_keys"] = claim.keys() == {
+        "schema", "operation", "policy", "before", "after", "components", "blocks",
+        "largest_block", "links", "assignment", "transitions", "moved", "from_train",
+        "unresolved", "passed"}
+    failed = sorted(name for name, ok in checks.items() if not ok)
+    return {"schema": 1, "operation": "verify-repair", "verified": not failed,
+            "passed": not failed and gate, "failed_checks": failed,
+            "before_findings": before["findings"],
+            "after_findings": after["findings"] if after else None,
+            "unresolved": len(locks.conflicts), "moved": moved, "from_train": from_train}
+
+
+def verification_cli(args):
+    # No input paths, IDs, arbitrary report keys or exception strings in output.
+    stage = "policy"
+    try:
+        if not 0 < args.threshold <= 1 or len(str(args.seed)) > MAX_NUMBER_CHARS:
+            raise ValueError
+        stage = "original"
+        rows = read(args.input)
+        stage = "candidate"
+        candidate = read(args.candidate)
+        stage = "report"
+        claim = read_report(args.report)
+        stage = "constraints"
+        result = verify_repair(rows, candidate, claim, args.threshold, args.seed,
+                               args.lock_near, args.chronological)
+        status = 0 if result["passed"] else 1
+    except (OSError, ValueError, csv.Error, InvalidOperation, RecursionError) as error:
+        if isinstance(error, Infeasible):
+            stage = "infeasible"
+        elif isinstance(error, NearLimit):
+            stage = "near_budget"
+        result = {"schema": 1, "operation": "verify-repair", "verified": False,
+                  "passed": False, "error": stage}
+        status = 2
+    if args.json:
+        print(json.dumps(result, sort_keys=True, indent=2))
+    elif status == 2:
+        print("Verification incomplete at", stage)
+    else:
+        print("Evidence", "MATCH" if result["verified"] else "MISMATCH")
+        if result["failed_checks"]:
+            print("Failed checks", ", ".join(result["failed_checks"]))
+        print("Findings before and after", result["before_findings"], result["after_findings"])
+        print("Unresolved conflicts", result["unresolved"])
+        print("Rows moved", result["moved"], "from training", result["from_train"])
+        print("Verification gate", "PASS" if result["passed"] else "FAIL")
+    return status
 
 
 def write_candidate(path, rows):
@@ -458,24 +666,32 @@ def main(argv=None):
     check = commands.add_parser("audit", help="check existing partitions")
     split = commands.add_parser("split", help="assign groups and audit the result")
     fix = commands.add_parser("repair", help="repartition grouped, already split data")
-    for command in (check, split, fix):
+    verify = commands.add_parser("verify-repair", help="check a handoff under your expected policy",
+                                 description="Read-only verification. Repeat the original repair flags.")
+    for command in (check, split, fix, verify):
         command.add_argument("input", type=Path)
         command.add_argument("--threshold", type=float, default=0.8,
                              help="near Jaccard threshold (default 0.8)")
         command.add_argument("--json", action="store_true",
-                             help="print JSON evidence (repair includes all IDs)")
+                             help="print JSON evidence (repair includes all IDs)" if command != verify
+                             else "print only check names, aggregate counts and verdicts")
+    verify.add_argument("candidate", type=Path)
+    verify.add_argument("report", type=Path, help="repair --json report")
     for command in (check, split):
         command.add_argument("--max-findings", type=int, default=0)
     for command in (split, fix):
         command.add_argument("output", type=Path, help="new .jsonl file")
     split.add_argument("--seed", type=int, default=42)
-    fix.add_argument("--lock-near", action="store_true",
-                     help="also join similar texts, including within splits")
-    mode = fix.add_mutually_exclusive_group()
-    mode.add_argument("--seed", type=int, default=42, help="tie breaker (default 42)")
-    mode.add_argument("--chronological", action="store_true",
-                      help="require strictly separated UTC intervals instead of seeded placement")
+    for cmd in (fix, verify):
+        cmd.add_argument("--lock-near", action="store_true",
+                         help="also join similar texts, including within splits")
+        mode = cmd.add_mutually_exclusive_group()
+        mode.add_argument("--seed", type=int, default=42, help="tie breaker (default 42)")
+        mode.add_argument("--chronological", action="store_true",
+                          help="require strictly separated UTC intervals instead of seeded placement")
     args = parser.parse_args(argv)
+    if args.command == "verify-repair":
+        return verification_cli(args)
     if not 0 < args.threshold <= 1 or getattr(args, "max_findings", 0) < 0:
         parser.error("threshold in (0,1] and nonnegative budget required")
     try:

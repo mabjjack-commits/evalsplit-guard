@@ -109,6 +109,58 @@ Inspect changes to class balance, group sizes and task difficulty separately.
    count. Each audit separately enforces the near-search budgets below. Highly
    repetitive prompts can exhaust them well before the row limit.
 
+## Verify a repair handoff
+
+A reviewer needs the original, the proposed dataset and the **full**
+`repair --json` report. Reuse the files from the [repair example](#repair-an-existing-split).
+Agree on the policy independently and supply it again. The verifier reads
+the three files and prints a verdict. It creates no candidate or report files.
+
+```sh
+python3 evalsplit_guard.py verify-repair examples/repairable.csv reviewed.jsonl review.json \
+  --lock-near --chronological --json
+```
+
+Expect `verified: true`, `passed: true`, 8 findings before and 0 after.
+Five rows moved, two from training. Omit `--lock-near` here to see a policy
+mismatch. Defaults are seed 42, threshold 0.8, no near locks and no strict
+time cuts. Use the original threshold in (0, 1] and repeat either the seed
+or `--chronological`. The report cannot change these parameters or grant
+a findings allowance.
+
+| Exit | Meaning | Action |
+| --- | --- | --- |
+| 0 | Evidence matches and the recomputed gate passes. | Review historical exposure and distribution changes. |
+| 1 | `verified: false` means mismatched evidence, policy or plan. | Inspect the names in `failed_checks`. |
+| 1 | `verified: true` with `passed: false` means a faithfully reported failure. | Resolve remaining audit findings or label/source conflicts. |
+| 2 | Verification could not finish. | Check input format, duplicate IDs, report schema, feasibility and resource limits. |
+
+Only exit 0 passes CI. Human and JSON verification summaries omit IDs, field
+values, paths and fingerprints. Counts that cannot be computed are null.
+Keep the original repair report private, as it contains the complete ID list.
+
+The verifier compares the two ID sets and every parsed field except split.
+It independently counts transitions and checks each assignment, reruns
+both audits including hashes, witnesses and gate decisions, reconstructs
+the locks and checks strict UTC ordering when requested. It replays the
+same deterministic optimizer in memory. A different clean split, even an
+equally good alternative, fails replay. This shares the audit and planner
+implementation with repair. A successful result establishes consistency
+with those algorithms. It cannot authenticate the files, rule out coordinated
+replacement of all three, or tell which data a model actually saw. Obtain the
+original from a trusted source. `from_train` counts rows leaving the supplied
+training partition only.
+
+Use schema 1 reports from the same algorithm and Python Unicode database
+(including reports from revision `aac2d86`). Dataset row order and JSON
+object key order may change. Report array order, field types and evidence
+must be preserved. Unexpected report keys fail verification. Both datasets
+retain the usual limits. Reports must be UTF-8 JSON up to 32 MiB, with no
+duplicate keys, at most 12 nesting levels, 300,000 arrays/objects, 1,000,000
+structural commas and 256 characters per numeric token, including the
+expected seed. A large valid repair report can exceed these verification
+limits. In that case verification stops with exit 2.
+
 ## Input contract
 
 One UTF-8 .jsonl object per nonblank line or a UTF-8 .csv with a header.
@@ -156,7 +208,7 @@ chronological repair keeps tied instants together.
 
 ## Policy and evidence
 
-All commands report to stdout. Use `--json` for counts, up to five witness
+Audit, split and repair report to stdout. Use `--json` for counts, up to five witness
 pairs per rule, split sizes, available columns, thresholds, work counters,
 Unicode version and SHA-256. Reports include IDs but omit text, labels, group
 values, timestamps and sources. Keep data, IDs and fingerprints private as appropriate.
