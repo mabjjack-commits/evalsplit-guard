@@ -445,6 +445,45 @@ def repair(rows, threshold=0.8, seed=42, lock_near=False, chronological=False):
     }
 
 
+# Keep schema 1 binary64 scoring. Accept only decimal values recovered
+# unchanged from the exact spelling Python writes into a JSON report.
+_DECIMAL_TOKEN = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def _threshold_value(exact):
+    if not exact.is_finite() or not 0 < exact <= 1:
+        raise ValueError("threshold must be in (0, 1]")
+    number = float(exact)
+    if Decimal(str(number)) != exact:
+        raise ValueError("threshold loses precision in the JSON report")
+    return number
+
+
+def parse_threshold(token):
+    if len(token) > MAX_NUMBER_CHARS or not _DECIMAL_TOKEN.fullmatch(token):
+        raise ValueError("expected a decimal threshold of at most 256 characters")
+    try:
+        return _threshold_value(Decimal(token))
+    except (InvalidOperation, OverflowError):
+        raise ValueError("unsupported threshold exponent") from None
+
+
+def _report_thresholds_match(claim, threshold):
+    for section in ("policy", "before", "after"):
+        obj = claim.get(section)
+        value = obj.get("threshold") if isinstance(obj, dict) else None
+        if type(value) is float:  # In-memory output of repair().
+            value = Decimal(str(value))
+        if not isinstance(value, Decimal):
+            return False
+        try:
+            if _threshold_value(value) != threshold:
+                return False
+        except (ValueError, InvalidOperation, OverflowError):
+            return False
+    return True
+
+
 def _report_number(token):
     if len(token) > MAX_NUMBER_CHARS:
         raise ValueError
@@ -540,6 +579,7 @@ def verify_repair(rows, candidate, claim, threshold, seed, lock_near, chronologi
         "fields": same_fields,
         "splits": names == targets.keys(),
         "policy": _matches(claim.get("policy"), policy),
+        "thresholds": _report_thresholds_match(claim, threshold),
         "before": _matches(claim.get("before"), before),
         "after": after is not None and _matches(claim.get("after"), after),
         "links": _matches(claim.get("links"), locks.links),
@@ -601,7 +641,8 @@ def verification_cli(args):
     # No input paths, IDs, arbitrary report keys or exception strings in output.
     stage = "policy"
     try:
-        if not 0 < args.threshold <= 1 or len(str(args.seed)) > MAX_NUMBER_CHARS:
+        threshold = parse_threshold(args.threshold)
+        if len(str(args.seed)) > MAX_NUMBER_CHARS:
             raise ValueError
         stage = "original"
         rows = read(args.input)
@@ -610,7 +651,7 @@ def verification_cli(args):
         stage = "report"
         claim = read_report(args.report)
         stage = "constraints"
-        result = verify_repair(rows, candidate, claim, args.threshold, args.seed,
+        result = verify_repair(rows, candidate, claim, threshold, args.seed,
                                args.lock_near, args.chronological)
         status = 0 if result["passed"] else 1
     except (OSError, ValueError, csv.Error, InvalidOperation, RecursionError) as error:
@@ -660,8 +701,27 @@ def summary(report):
         print(kind, count, json.dumps(report["samples"][kind]))
 
 
+class PolicyParser(argparse.ArgumentParser):
+    """Subparsers inherit this class, so every command requires full option names."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+
+def _single_options(parser, args):
+    # Collect explicit uses before assigning defaults. In older argparse,
+    # an explicit integer identical to a default can evade mutual exclusion.
+    defaults = {"threshold": "0.8", "seed": 42, "max_findings": 0,
+                "lock_near": False, "chronological": False, "json": False}
+    for key, default in defaults.items():
+        values = getattr(args, key, None)
+        if values and len(values) > 1:
+            parser.error("--" + key.replace("_", "-") + " may only be specified once")
+        setattr(args, key, values[0] if values else default)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = PolicyParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser("audit", help="check existing partitions")
     split = commands.add_parser("split", help="assign groups and audit the result")
@@ -670,39 +730,41 @@ def main(argv=None):
                                  description="Read-only verification. Repeat the original repair flags.")
     for command in (check, split, fix, verify):
         command.add_argument("input", type=Path)
-        command.add_argument("--threshold", type=float, default=0.8,
+        command.add_argument("--threshold", action="append",
                              help="near Jaccard threshold (default 0.8)")
-        command.add_argument("--json", action="store_true",
+        command.add_argument("--json", action="append_const", const=True,
                              help="print JSON evidence (repair includes all IDs)" if command != verify
                              else "print only check names, aggregate counts and verdicts")
     verify.add_argument("candidate", type=Path)
     verify.add_argument("report", type=Path, help="repair --json report")
     for command in (check, split):
-        command.add_argument("--max-findings", type=int, default=0)
+        command.add_argument("--max-findings", type=int, action="append")
     for command in (split, fix):
         command.add_argument("output", type=Path, help="new .jsonl file")
-    split.add_argument("--seed", type=int, default=42)
+    split.add_argument("--seed", type=int, action="append")
     for cmd in (fix, verify):
-        cmd.add_argument("--lock-near", action="store_true",
+        cmd.add_argument("--lock-near", action="append_const", const=True,
                          help="also join similar texts, including within splits")
         mode = cmd.add_mutually_exclusive_group()
-        mode.add_argument("--seed", type=int, default=42, help="tie breaker (default 42)")
-        mode.add_argument("--chronological", action="store_true",
+        mode.add_argument("--seed", type=int, action="append", help="tie breaker (default 42)")
+        mode.add_argument("--chronological", action="append_const", const=True,
                           help="require strictly separated UTC intervals instead of seeded placement")
     args = parser.parse_args(argv)
+    _single_options(parser, args)
     if args.command == "verify-repair":
         return verification_cli(args)
-    if not 0 < args.threshold <= 1 or getattr(args, "max_findings", 0) < 0:
-        parser.error("threshold in (0,1] and nonnegative budget required")
+    if args.max_findings < 0:
+        parser.error("nonnegative budget required")
     try:
+        threshold = parse_threshold(args.threshold)
         rows = read(args.input, args.command == "split")
         if args.command == "repair":
-            rows, report = repair(rows, args.threshold, args.seed,
+            rows, report = repair(rows, threshold, args.seed,
                                   args.lock_near, args.chronological)
         else:
             if args.command == "split":
                 rows = assign(rows, args.seed)
-            report = audit(rows, args.threshold, args.max_findings)
+            report = audit(rows, threshold, args.max_findings)
             if args.command == "split":
                 report["seed"] = args.seed
         if args.command != "audit":

@@ -206,6 +206,38 @@ chronological repair keeps tied instants together.
   bad offsets or collapse sub-microsecond differences. Re-audit affected
   datasets and regenerate any chronological candidates.
 
+## CLI policy values
+
+Spell each long option in full and use it **once**. Repetition fails with
+exit 2 even for identical values, switches such as `--json`, mixed spellings
+like `--threshold .8 --threshold=1`, or flags on either side of a path.
+Abbreviations such as `--th` are disabled. Choose either `--chronological`
+or an explicit `--seed`, including the default seed 42. Policy errors occur
+before any candidate is written.
+
+All four commands parse the threshold as an exact ASCII decimal in (0, 1]
+before converting to a float. A sign, decimal point and base-10 exponent
+are allowed. The limit is 256 characters. Omit whitespace and digit separators.
+The decimal value must survive conversion to the schema 1 JSON number and
+back to decimal. This means `Decimal(str(float(x))) == Decimal(x)` for the
+accepted token x. Trailing zeros have no effect.
+
+| Input | Result |
+| --- | --- |
+| `.8`, `0.800`, `8e-1` | Same threshold, written as 0.8 |
+| `1.0000000000000001` | Exit 2, above the upper bound |
+| `0.99999999999999999`, `1e-400` | Exit 2, precision would be lost |
+
+Schema 1 keeps its binary64 Jaccard comparison, including floating-point
+ties, for reproducibility. Decimal input validation does not make the
+similarity calculation exact rational arithmetic. Verification checks the
+threshold in policy and both audit sections against the expected value.
+An inconsistent numeric claim fails verification (exit 1). Duplicate JSON
+keys, including nested policy fields, invalidate the report (exit 2).
+Earlier reports record only the effective value. They cannot reveal whether
+an old command rounded an input or overrode an option. Re-run questionable
+jobs with the original intended policy.
+
 ## Policy and evidence
 
 Audit, split and repair report to stdout. Use `--json` for counts, up to five witness
