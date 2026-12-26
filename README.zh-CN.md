@@ -46,8 +46,9 @@ py -3 evalsplit_guard.py verify-repair examples\repairable.csv "new split.jsonl"
 - 运行 `python tests/cli_smoke.py -v` 和 `python -m unittest discover -s tests -v`。
   冒烟测试在含中文和空格的临时目录实跑四个命令，需要临时目录支持硬链接。
   回归测试另模拟链接失败和其他进程抢先创建目标。[CI 配置](.github/workflows/ci.yml)
-  覆盖 Ubuntu 24.04（Python 3.9、3.13）、Windows Server 2025 和 macOS 15（3.13）。
-  实测结果以对应提交的任务记录为准，同一系统的不同文件系统也可能行为不同。
+  目标为 Ubuntu 24.04（Python 3.9、3.13）、Windows Server 2025 和 Intel 版 macOS 15
+  （后两者使用 Python 3.13）。实测结果以对应提交的任务记录为准，Intel 结果不能证明
+  ARM64 已通过测试。同一系统的不同文件系统也可能行为不同。
 
 ## 命令行门槛
 

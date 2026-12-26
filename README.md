@@ -302,8 +302,9 @@ The smoke tests launch all four commands from a temporary directory with
 spaces and Unicode in its path. They require working hard links there.
 The regression suite also simulates link refusal and a competing writer.
 [CI](.github/workflows/ci.yml) targets Ubuntu 24.04 (Python 3.9 and 3.13),
-Windows Server 2025 and macOS 15 (3.13). Check the run for the exact commit
-and runner. Filesystem support can vary even within one OS.
+Windows Server 2025 and macOS 15 on Intel (3.13). Check the run for the
+exact commit and runner. Intel results cannot establish arm64 coverage.
+Filesystem support can vary even within one OS.
 
 ## Verify the planner
 
