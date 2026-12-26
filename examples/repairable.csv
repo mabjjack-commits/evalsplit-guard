@@ -1,0 +1,11 @@
+id,text,split,group,label,source,time
+a,Open bay seven,test,port-4,open,orbit,2025-04-01T01:00:00Z
+b,Open bay seven,train,port-7,open,orbit,2025-04-01T02:00:00Z
+c,ＯＰＥＮ  bay Seven,validation,port-8,open,orbit,2025-04-01T03:00:00Z
+d,Scan the west ridge before the rover reaches marker 17,train,port-8,scan,orbit,2025-04-01T04:00:00Z
+e,Scan the west ridge before the rover reaches marker 18,test,port-9,scan,orbit,2025-04-01T05:00:00Z
+f,Unpack the solar kit,train,base-1,unpack,orbit,2025-04-01T04:00:00+01:00
+g,Log the battery voltage,validation,base-2,record,orbit,2025-04-02T01:00:00Z
+h,Seal the emergency hatch,train,base-3,close,orbit,2025-04-02T06:00:00Z
+i,Charge the beacon,test,base-4,power,orbit,2025-04-03T01:00:00Z
+j,Count the spare wheels,train,base-5,count,orbit,2025-04-03T02:00:00Z
