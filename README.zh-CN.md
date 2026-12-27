@@ -1,14 +1,48 @@
 # EvalSplit Guard 中文速查
 
-Python 3.9 及以上，标准库即可。所有样例均为虚构数据。运行时离线。
+[English](README.md) · Python 3.9+ · [MIT 许可](LICENSE)
+
+训练集和测试集里没有重复的题目，也可能出现同一会话的两条记录。用这个离线脚本核对分组、文本和时间，再检查修复方案。样例全部为虚构数据。
+
+## 快速开始
+
+只需标准库，无需安装或账号。用自己的数据时可单独复制 `evalsplit_guard.py`，再分发时请保留 [MIT 声明](LICENSE)。样例和测试需要完整仓库。以下命令在 macOS 或 Linux 上运行，Windows 见[跨平台示例](#跨平台文件与检查)。
 
 ```sh
-python3 evalsplit_guard.py audit examples/clean.jsonl
-python3 evalsplit_guard.py audit examples/leaky.csv --json
-python3 evalsplit_guard.py split examples/tasks.jsonl candidate.jsonl --seed 42
+git clone https://github.com/mabjjack-commits/evalsplit-guard.git
+cd evalsplit-guard
 ```
 
-第二条命令故意失败，5 条记录触发 12 项发现。同一对记录可能命中多条规则。
+**先找问题。** 在交互终端单独运行，预期退出 **1**。
+
+```sh
+python3 evalsplit_guard.py audit examples/repairable.csv
+```
+
+首行是 `FAIL 8 findings`。例如 `c` 和 `d` 是不同指令，却把同一会话 `port-8` 拆到了验证集和训练集。8 是命中规则的次数，同一行可能参与多次。
+
+**再修复并验收。** 在同一个终端用新临时目录保存候选和报告。目录所在文件系统需要支持硬链接。
+
+```sh
+work=$(mktemp -d) &&
+python3 evalsplit_guard.py repair examples/repairable.csv "$work/reviewed.jsonl" \
+  --lock-near --chronological --json > "$work/review.json" &&
+python3 evalsplit_guard.py verify-repair examples/repairable.csv \
+  "$work/reviewed.jsonl" "$work/review.json" --lock-near --chronological
+```
+
+预期退出 **0**，显示 `Evidence MATCH`、`Findings before and after 8 0` 和 `Verification gate PASS`。共移动 5 行，其中 `h`、`j` 从训练集移到测试集。**模型若学过这两行，重新划分无法抹去训练历史。** 另取未见数据或从干净起点重新训练。详见[修复策略](#修复已有划分)和[只读验收](#只读验收修复结果)。
+
+## 为数据首次划分训练集和测试集
+
+```sh
+out=$(mktemp -d) &&
+python3 evalsplit_guard.py split examples/tasks.jsonl "$out/candidate.jsonl" --seed 42 &&
+python3 evalsplit_guard.py audit "$out/candidate.jsonl"
+```
+
+两步均应退出 0。也可单独运行 `python3 evalsplit_guard.py audit examples/leaky.csv`，观察 5 行数据触发 12 项发现，退出 1。
+
 退出码 0 表示未超预算（默认零容忍），1 表示超出预算，2 表示参数、
 输入、读写或资源限制错误。分割会自动审计，返回 1 时仍保留候选文件，
 仅在返回 0 后接入下游。输出文件须为新路径。
@@ -43,7 +77,7 @@ py -3 evalsplit_guard.py verify-repair examples\repairable.csv "new split.jsonl"
   再创建硬链接。目标已存在或系统拒绝链接时返回 2，无复制或覆盖回退。
   该保护仅针对候选文件，不保证断电持久性。重定向可能在程序启动前截断报告。
   Windows PowerShell 5.1 还可能将报告转为 UTF-16，建议用 cmd.exe 或按字节捕获输出。
-- 运行 `python tests/cli_smoke.py -v` 和 `python -m unittest discover -s tests -v`。
+- 运行 `python3 tests/cli_smoke.py -v` 和 `python3 -m unittest discover -s tests -v`。
   冒烟测试在含中文和空格的临时目录实跑四个命令，需要临时目录支持硬链接。
   回归测试另模拟链接失败和其他进程抢先创建目标。[CI 配置](.github/workflows/ci.yml)
   目标为 Ubuntu 24.04（Python 3.9、3.13）、Windows Server 2025 和 Intel 版 macOS 15
@@ -86,10 +120,10 @@ ASCII 字符，可带正负号、小数点和十进制指数，不接受空白�
 ID 排序。分割与修复通过同目录临时文件和硬链接防止覆盖及写入半成品，
 请使用支持硬链接的文件系统。重定向报告时也请另选新文件名。
 
+[快速开始](#快速开始)生成的 `"$work/reviewed.jsonl"` 可以单独复查。
+
 ```sh
-python3 evalsplit_guard.py repair examples/repairable.csv reviewed.jsonl \
-  --lock-near --chronological --json > review.json
-python3 evalsplit_guard.py audit reviewed.jsonl
+python3 evalsplit_guard.py audit "$work/reviewed.jsonl"
 ```
 
 - 会话相同、文本相同或归一化相同的记录会连成不可拆分的簇。
@@ -114,11 +148,11 @@ python3 evalsplit_guard.py audit reviewed.jsonl
 
 ## 只读验收修复结果
 
-接着上面的例子，复核人拿到原始数据、候选数据、完整的修复 JSON 报告后，
+沿用[快速开始](#快速开始)的 `$work` 目录。复核人拿到原始数据、候选数据和完整的修复 JSON 报告后，
 按双方事先约定的策略执行以下命令。命令只读三个文件，在终端输出摘要。
 
 ```sh
-python3 evalsplit_guard.py verify-repair examples/repairable.csv reviewed.jsonl review.json \
+python3 evalsplit_guard.py verify-repair examples/repairable.csv "$work/reviewed.jsonl" "$work/review.json" \
   --lock-near --chronological --json
 ```
 

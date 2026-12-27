@@ -1,6 +1,6 @@
 # EvalSplit Guard
 
-[![CI](https://github.com/mabjjack-commits/evalsplit-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/mabjjack-commits/evalsplit-guard/actions/workflows/ci.yml) · [中文说明](README.zh-CN.md) · MIT
+[![CI](https://github.com/mabjjack-commits/evalsplit-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/mabjjack-commits/evalsplit-guard/actions/workflows/ci.yml) · [中文说明](README.zh-CN.md) · [MIT](LICENSE)
 
 Check agent trajectories and LLM evaluation datasets before trusting a score.
 A test prompt might be unique but share a session with training data.
@@ -9,41 +9,36 @@ which records deserve review and gives CI a reproducible pass/fail decision.
 
 ## Try it
 
-Python 3.9+ with the standard library. Clone or copy the single Python file.
-No installation, model, network calls or telemetry at runtime.
+Python 3.9+ and the standard library are enough. No installation, account or network access at runtime. For your own data, you only need `evalsplit_guard.py`. Retain the copyright and permission notice from [LICENSE](LICENSE) when redistributing the script. The synthetic examples and tests need the full checkout. Use a macOS or Linux shell below, or see the [Windows example](#portable-files-and-cli-checks).
 
 ```sh
 git clone https://github.com/mabjjack-commits/evalsplit-guard.git
 cd evalsplit-guard
-python3 -m unittest discover -s tests -v
-python3 evalsplit_guard.py audit examples/clean.jsonl
-python3 evalsplit_guard.py split examples/tasks.jsonl candidate.jsonl --seed 42 --json
-python3 evalsplit_guard.py audit candidate.jsonl --json > report.json
 ```
 
-Now try an intentional failure on synthetic data.
+**Find the leak.** Run this separately in an interactive shell. Expect exit **1**.
 
 ```sh
-python3 evalsplit_guard.py audit examples/leaky.csv
+python3 evalsplit_guard.py audit examples/repairable.csv
 ```
 
-Expect **exit 1 and 12 findings** across five rows. Records a and b repeat
-a prompt with incompatible labels. Records a and e share a session despite
-different tasks. Records d and e differ by the gate letter (Jaccard 0.962963).
-Review the pair before deleting anything. Fix the upstream grouping or labels,
-then re-run the audit. All example data is invented.
+The first line is `FAIL 8 findings`. For example, `c` and `d` have different instructions, but session `port-8` straddles validation and training. Findings count evidence across rules. A row can contribute more than once.
 
 ## Repair an existing split
 
-Use `repair` when you have both group IDs and existing assignments. Keep the
-original file. The new JSONL preserves every record and changes only its split
-value, sorting by ID. Review moves before rebuilding any model or benchmark.
+**Propose a split and verify the handoff.** Use the same shell and a filesystem with hard links. A fresh temporary directory keeps the original and previous reports intact. Both commands must use the same policy.
 
 ```sh
-python3 evalsplit_guard.py repair examples/repairable.csv reviewed.jsonl \
-  --lock-near --chronological --json > review.json
-python3 evalsplit_guard.py audit reviewed.jsonl
+work=$(mktemp -d) &&
+python3 evalsplit_guard.py repair examples/repairable.csv "$work/reviewed.jsonl" \
+  --lock-near --chronological --json > "$work/review.json" &&
+python3 evalsplit_guard.py verify-repair examples/repairable.csv \
+  "$work/reviewed.jsonl" "$work/review.json" --lock-near --chronological
 ```
+
+Expect exit **0**, `Evidence MATCH`, `Findings before and after 8 0` and `Verification gate PASS`. Five rows moved, including two from training. See [read-only verification](#verify-a-repair-handoff) for JSON output.
+
+Use `repair` when you have both group IDs and existing assignments. The new JSONL preserves every record and changes only its split value, sorting by ID. Review moves before rebuilding any model or benchmark.
 
 The synthetic rover data includes three spellings/copies of one instruction,
 a shared session, a near pair and overlapping session times. Try each policy
@@ -112,12 +107,12 @@ Inspect changes to class balance, group sizes and task difficulty separately.
 ## Verify a repair handoff
 
 A reviewer needs the original, the proposed dataset and the **full**
-`repair --json` report. Reuse the files from the [repair example](#repair-an-existing-split).
+`repair --json` report. Reuse `$work` from the [repair example](#repair-an-existing-split) in the same shell.
 Agree on the policy independently and supply it again. The verifier reads
 the three files and prints a verdict. It creates no candidate or report files.
 
 ```sh
-python3 evalsplit_guard.py verify-repair examples/repairable.csv reviewed.jsonl review.json \
+python3 evalsplit_guard.py verify-repair examples/repairable.csv "$work/reviewed.jsonl" "$work/review.json" \
   --lock-near --chronological --json
 ```
 
@@ -160,6 +155,16 @@ duplicate keys, at most 12 nesting levels, 300,000 arrays/objects, 1,000,000
 structural commas and 256 characters per numeric token, including the
 expected seed. A large valid repair report can exceed these verification
 limits. In that case verification stops with exit 2.
+
+## Start without assignments
+
+```sh
+out=$(mktemp -d) &&
+python3 evalsplit_guard.py split examples/tasks.jsonl "$out/candidate.jsonl" --seed 42 &&
+python3 evalsplit_guard.py audit "$out/candidate.jsonl"
+```
+
+Both commands should exit 0. For a separate negative control, run `python3 evalsplit_guard.py audit examples/leaky.csv`. Expect exit 1 and 12 findings across five rows. Records a and b repeat a prompt with incompatible labels. Records d and e differ by a gate letter (Jaccard 0.962963). Review these pairs before deleting anything.
 
 ## Input contract
 
@@ -297,7 +302,7 @@ py -3 evalsplit_guard.py verify-repair examples\repairable.csv "new split.jsonl"
   no copy or overwrite fallback. This protects publication of the candidate
   only. It does not ensure crash durability or protect a redirected report.
 
-Run `python tests/cli_smoke.py -v` and `python -m unittest discover -s tests -v`.
+Run `python3 tests/cli_smoke.py -v` and `python3 -m unittest discover -s tests -v`.
 The smoke tests launch all four commands from a temporary directory with
 spaces and Unicode in its path. They require working hard links there.
 The regression suite also simulates link refusal and a competing writer.
