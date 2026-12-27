@@ -1,0 +1,6 @@
+id,text,split,group
+a,Align the prism,train,bench-1
+b,Align the prism,test,bench-1
+c,Write a ticket,train,desk-2
+d,File the invoice,test,desk-2
+zz,Align the prism,train,bench-1
