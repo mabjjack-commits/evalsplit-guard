@@ -183,7 +183,7 @@ def normalize(text):
 
 def near(buckets, threshold, flag, on_near=None):
     # Each distinct trigram contributes exactly one posting per normalized text.
-    index = defaultdict(list)
+    index = {}
     sizes = {}
     hits = total = 0
     for text, parts in buckets.items():
@@ -195,24 +195,35 @@ def near(buckets, threshold, flag, on_near=None):
             raise NearLimit("trigram budget exceeded")
         overlap = Counter()
         for gram in grams:
-            posting = index[gram]
+            # Store the first text directly. Only repeated grams need a posting list.
+            posting = index.get(gram)
+            if posting is None:
+                index[gram] = text
+                continue
+            if isinstance(posting, str):
+                posting = index[gram] = [posting]
             hits += len(posting)
             if hits > MAX_HITS:
                 raise NearLimit("posting budget exceeded")
             overlap.update(posting)
             posting.append(text)
         sizes[text] = len(grams)
-        for other, common in sorted(overlap.items()):
+        # Only matches are observable. Keep lexical order for samples and locks.
+        matches = []
+        for other, common in overlap.items():
             score = common / (sizes[text] + sizes[other] - common)
             if score >= threshold:
-                if on_near is not None:
-                    # Lock representatives even when both reside in the same partition.
-                    on_near("near", next(iter(parts.values()))[0],
-                            next(iter(buckets[other].values()))[0], score)
-                for a, left in parts.items():
-                    for b, right in buckets[other].items():
-                        if a != b:
-                            flag("near", left[0], right[0], round(score, 6))
+                matches.append((other, score))
+        matches.sort()
+        for other, score in matches:
+            if on_near is not None:
+                # Lock representatives even when both reside in the same partition.
+                on_near("near", next(iter(parts.values()))[0],
+                        next(iter(buckets[other].values()))[0], score)
+            for a, left in parts.items():
+                for b, right in buckets[other].items():
+                    if a != b:
+                        flag("near", left[0], right[0], round(score, 6))
     return {"grams": total, "posting_hits": hits}
 
 
