@@ -40,6 +40,23 @@ class Audit(unittest.TestCase):
         self.assertEqual(guard.audit(rows, 5/7)["counts"], {"near": 1})
         self.assertTrue(guard.audit(rows, .72)["passed"])
 
+    def test_near_order_and_work_across_thresholds(self):
+        # Eight common trigrams, one rare trigram per suffix. Insertion order
+        # differs from the lexical order required for witnesses and repair.
+        rows = [dict(id=c, split="train", text="abcdefghij" + c) for c in "zbxaq"]
+        rows.append(dict(id="last", split="test", text="abcdefghij"))
+        for threshold, locks in [(0.8, 15), (0.81, 5)]:
+            seen = []
+            report = guard.audit(rows, threshold, on_near=lambda k, a, b, s: seen.append(b["id"]))
+            self.assertEqual(report["work"], {"grams": 53, "posting_hits": 120})
+            self.assertEqual(len(seen), locks)
+            self.assertEqual(seen[-5:], list("abqxz"))
+            self.assertEqual([item["ids"][1] for item in report["samples"]["near"]], seen[-5:])
+        with patch.object(guard, "MAX_HITS", 120):
+            self.assertTrue(guard.audit(rows, 1.0)["passed"])
+        with patch.object(guard, "MAX_HITS", 119), self.assertRaises(guard.NearLimit):
+            guard.audit(rows, 1.0)
+
     def test_limits(self):
         for limit in ("MAX_GRAMS", "MAX_HITS"):
             with patch.object(guard, limit, 0), self.assertRaises(ValueError):
